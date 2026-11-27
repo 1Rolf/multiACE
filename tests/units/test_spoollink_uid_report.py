@@ -71,7 +71,9 @@ class FakeReactor(object):
         return self.t
 
 
-_NAMES = ('_spoollink_uid_tick', '_spoollink_uid_log', '_spoollink_head_slot_uid',
+_NAMES = ('_spoollink_uid_tick', '_spoollink_uid_retreat',
+          '_spoollink_uid_forget_all',
+          '_spoollink_uid_log', '_spoollink_head_slot_uid',
           '_spoollink_bound_uid', '_spoollink_fd_capable',
           '_fd_card_uid_hex', '_spoollink_tag_data',
           '_fd_write', '_spoollink_send',
@@ -101,6 +103,7 @@ def _rig(mode='spoollink', event_time=True, fd=True):
             self.printer = Printer()
             self.reactor = FakeReactor()
             self._swap_in_progress = False
+            self._loading_heads = set()
             self._head_source = {0: None, 1: None, 2: None, 3: None}
             self._rc_last_uid = {}
             self._info_per_ace = {0: {'slots': [{} for _ in range(4)]}}
@@ -183,43 +186,31 @@ def test_same_uid_already_present_is_adopted_without_new_event():
     assert ace._spoollink_uid_reported[0]['uid'] == UID
 
 
-def test_data_arriving_after_uid_is_refreshed_without_new_event():
-    """A load stamps head_source before its capture is filled: the UID goes
-    out first, the filament fields follow on a later tick - with the SAME
-    event time, so SpoolLink does not resolve twice."""
+def test_edit_after_load_is_refreshed_without_new_event():
+    """E17: the user corrects the colour of a loaded head (slot override /
+    display edit, folded into head_source). The entry follows with the
+    SAME event time, so SpoolLink does not resolve twice."""
     ace = _rig()
-    ace.load(0, 0, 0, UID, typ='', color='')
-    ace._info_per_ace[0]['slots'][0].update({'type': '', 'color': [0, 0, 0]})
+    ace.load(0, 0, 0, UID)
     ace._spoollink_uid_tick()
     t = ace.fd_entry(0)['CARD_EVENT_TIME']
-    assert ace.fd_entry(0)['MAIN_TYPE'] == 'NONE'
-    ace._head_source[0].update({'type': 'PLA', 'color': 'F3E500'})
+    assert ace.fd_entry(0)['RGB_1'] == 0xF3E500
+    ace._head_source[0].update({'color': 'F5A0C8', 'brand': 'eSUN'})
     ace._spoollink_uid_tick()
     e = ace.fd_entry(0)
-    assert e['MAIN_TYPE'] == 'PLA' and e['RGB_1'] == 0xF3E500
+    assert e['RGB_1'] == 0xF5A0C8 and e['VENDOR'] == 'eSUN'
     assert e['CARD_EVENT_TIME'] == t
     assert e['CARD_UID'] == UID_BYTES
-
-
-def test_data_falls_back_to_live_slot_identity():
-    ace = _rig()
-    ace.load(0, 0, 0, UID, typ='', color='')
-    ace._info_per_ace[0]['slots'][0].update(
-        {'type': 'PETG', 'color': [0x11, 0x22, 0x33], 'brand': 'Sunlu'})
-    ace._spoollink_uid_tick()
-    e = ace.fd_entry(0)
-    assert e['MAIN_TYPE'] == 'PETG'
-    assert e['RGB_1'] == 0x112233
-    assert e['VENDOR'] == 'Sunlu'
+    ace._spoollink_uid_tick()                   # stable: no further write
+    assert ace.fd_entry(0)['CARD_EVENT_TIME'] == t
 
 
 def test_data_refresh_skipped_after_external_clear():
     ace = _rig()
-    ace.load(0, 0, 0, UID, typ='', color='')
-    ace._info_per_ace[0]['slots'][0].update({'type': '', 'color': [0, 0, 0]})
+    ace.load(0, 0, 0, UID)
     ace._spoollink_uid_tick()
-    ace.printer.fd._filament_info[0] = _struct()
-    ace._head_source[0].update({'type': 'PLA', 'color': 'F3E500'})
+    ace.printer.fd._filament_info[0] = _struct()          # e.g. unassign
+    ace._head_source[0].update({'color': 'F5A0C8'})
     ace._spoollink_uid_tick()
     assert ace.fd_entry(0)['CARD_UID'] == 0
 
@@ -287,6 +278,31 @@ def test_restart_reports_again():
     assert ace.fd_entry(0)['CARD_UID'] == UID_BYTES
 
 
+def test_mode_round_trip_retreats_and_reports_again():
+    """Leaving spoollink (cmd_ACE_SET_SPOOLMAN calls forget_all): our
+    entries are cleared (the exit-clear only reaches heads with a spool id),
+    the memory is dropped, a foreign entry stays. Coming back reports every
+    loaded head again."""
+    ace = _rig()
+    ace.load(0, 0, 0, UID)                       # unknown card
+    ace.load(1, 0, 1, UID2, fmt='openspool', sku='', color='112233')
+    ace.load(2, 0, 2, UID)
+    ace._spoollink_uid_tick()
+    ace.printer.fd._filament_info[1] = _struct()                 # exit-clear
+    ace.fd_entry(2)['CARD_UID'] = list(bytes.fromhex(UID2))      # foreign
+    ace.spool_mode = 'spoolman'
+    ace._spoollink_uid_forget_all()     # the mode switch's exit hook
+    ace._spoollink_uid_tick()           # no reports in the other world
+    assert ace.fd_entry(0)['CARD_UID'] == 0
+    assert ace.fd_entry(0)['OFFICIAL'] is False
+    assert ace.fd_entry(2)['CARD_UID'] == list(bytes.fromhex(UID2))
+    assert ace._spoollink_uid_reported == {}
+    ace.spool_mode = 'spoollink'
+    ace._spoollink_uid_tick()
+    assert ace.fd_entry(0)['CARD_UID'] == UID_BYTES
+    assert ace.fd_entry(1)['CARD_UID'] == list(bytes.fromhex(UID2))
+
+
 # -- gates -----------------------------------------------------------------
 
 def test_no_report_outside_spoollink_world():
@@ -349,6 +365,35 @@ def test_swap_in_progress_defers():
     ace._swap_in_progress = False
     ace._spoollink_uid_tick()
     assert ace.fd_entry(0)['CARD_UID'] == UID_BYTES
+
+
+def test_head_still_loading_defers():
+    # ACE_LOAD_HEAD stamps head_source before the feed; the UID must wait
+    # for the load to finish, as the heal loop does.
+    ace = _rig()
+    ace.load(0, 0, 0, UID)
+    ace._loading_heads.add(0)
+    ace._spoollink_uid_tick()
+    assert ace.fd_entry(0)['CARD_UID'] == 0
+    ace._loading_heads.discard(0)
+    ace._spoollink_uid_tick()
+    assert ace.fd_entry(0)['CARD_UID'] == UID_BYTES
+
+
+def test_failed_load_is_not_reported_and_clears_our_entry():
+    for flag in ('load_failed', 'gate_empty'):
+        ace = _rig()
+        ace.load(0, 0, 0, UID)
+        ace._head_source[0][flag] = True
+        ace._spoollink_uid_tick()
+        assert ace.fd_entry(0)['CARD_UID'] == 0, flag
+        ace._head_source[0][flag] = False
+        ace._spoollink_uid_tick()
+        assert ace.fd_entry(0)['CARD_UID'] == UID_BYTES, flag
+        ace._head_source[0][flag] = True
+        ace._spoollink_uid_tick()
+        assert ace.fd_entry(0)['CARD_UID'] == 0, flag
+        assert 0 not in ace._spoollink_uid_reported, flag
 
 
 # -- vendor ----------------------------------------------------------------
@@ -421,3 +466,23 @@ def test_resolver_without_card_uid_for_truncated_uid():
     _bind(ace, '88043EA5')
     ace._spoollink_send(0, 4, 'push')
     assert ace.printer.wh.calls[-1][1] == {'channel': 0, 'spool_id': 4}
+
+
+def test_last_resend_drops_card_uid():
+    """E14: SpoolLink drops the whole resolve when the card_uid cannot be
+    used (native tag store on an old Spoolman, card on several spools).
+    The last of the SPOOLLINK_SEND_MAX sends goes without it, so the spool
+    id still lands."""
+    ace = _rig()
+    ace.load(0, 0, 0, UID)
+    _bind(ace, UID)
+    SP = sys.modules[H.PKG + '.ace_spool']
+    sent = []
+    for _ in range(SP.SPOOLLINK_SEND_MAX):
+        ace._spoollink_send(0, 4, 'verify')
+        sent.append(ace.printer.wh.calls[-1][1].get('card_uid'))
+    assert sent == [UID] * (SP.SPOOLLINK_SEND_MAX - 1) + [None]
+    # a new spool starts with the card again
+    ace._spoollink_sent[0] = {'sid': 5, 'n': 0, 't': 0.}
+    ace._spoollink_send(0, 5, 'push')
+    assert ace.printer.wh.calls[-1][1].get('card_uid') == UID

@@ -169,11 +169,20 @@ class SpoolMixin:
                     return False
             wh = self.printer.lookup_object('webhooks')
             kw = {'channel': int(head), 'spool_id': int(smid)}
+            ent = self._spoollink_sent.get(head) or {'n': 0}
             _cuid = self._spoollink_bound_uid(head)
+            if _cuid and int(ent.get('n', 0)) + 1 >= SPOOLLINK_SEND_MAX:
+                # E14: SpoolLink drops the WHOLE resolve when it cannot use
+                # the card (native tag store on Spoolman < 0.27, card on
+                # several spools) - the spool id never lands. The last send
+                # goes without it: the spool (and the booking) wins over
+                # linking the card.
+                logging.info('[multiACE] [spoollink] head %d: last send '
+                             'without card_uid %s' % (self._raw(head), _cuid))
+                _cuid = ''
             if _cuid:
                 kw['card_uid'] = _cuid
             wh.call_remote_method(SPOOLLINK_RESOLVE_METHOD, **kw)
-            ent = self._spoollink_sent.get(head) or {'n': 0}
             self._spoollink_sent[head] = {
                 'sid': int(smid),
                 't': self.reactor.monotonic(),
@@ -331,7 +340,10 @@ class SpoolMixin:
             if not self.head_uses_ace(head):
                 return None, None, ''
             src = self._head_source.get(head)
-            if not src:
+            # A failed load keeps its stamp (load_failed, persisted) and an
+            # unload that found the gate empty marks gate_empty: neither
+            # head is fed, so no card - the same gate the heal uses.
+            if not src or src.get('load_failed') or src.get('gate_empty'):
                 return None, None, ''
             a, s = int(src['ace_index']), int(src['slot'])
             uid = self._slot_read_uid(a, s)
@@ -411,18 +423,9 @@ class SpoolMixin:
         spools as well (multiACE's ACE_TAG_WRITE included)."""
         out = {}
         try:
+            # The tick only runs after ACE_LOAD_HEAD finished, so this is
+            # the final stamp (override and device colour applied).
             src = self._head_source.get(head) or {}
-            if not (src.get('type') or '').strip():
-                # A load stamps head_source before its capture is filled:
-                # fall back to the slot's live identity until it is.
-                slots = (self._info_per_ace.get(a) or {}).get('slots') or []
-                slot = slots[s] if 0 <= s < len(slots) else {}
-                rgb = slot.get('color') or ()
-                src = {'type': slot.get('type'),
-                       'subtype': slot.get('subtype'),
-                       'brand': slot.get('brand'),
-                       'color': ('%02X%02X%02X' % tuple(int(c) for c in rgb[:3])
-                                 if len(rgb) >= 3 else '')}
             mt = (src.get('type') or '').strip()
             if not mt or mt.upper() == 'NONE':
                 return out
@@ -483,16 +486,25 @@ class SpoolMixin:
         Retreat: when the wanted UID goes away, the entry is cleared only
         if it still shows exactly the UID we wrote.
 
-        Data refresh: a load stamps head_source before its capture is
-        complete, so the filament fields can arrive after the UID. Same
-        card, different data, entry still ours -> the fields are rewritten
-        with the SAME event time (no second resolve)."""
+        Data refresh (E17): a loaded head's capture can still change - a
+        slot override edited, a display edit folded in, a new tag read of
+        the slot. Same card, different data, entry still ours -> the fields
+        are rewritten with the SAME event time: the Filament Manager and its
+        Create form follow the edit, SpoolLink (which resolves only on a
+        newer CARD_EVENT_TIME) does not resolve again."""
         if not self._spoollink_active() or self._swap_in_progress:
             return
         if not self._spoollink_fd_capable():
             return
         rep = self._spoollink_uid_reported
+        loading = getattr(self, '_loading_heads', ())
         for head in range(4):
+            if head in loading:
+                # ACE_LOAD_HEAD stamps head_source BEFORE the feed: report
+                # only once the load has finished (ok or load_failed), as
+                # the heal does - else a failed load leaves SpoolLink's
+                # claim on an empty head.
+                continue
             a, s, want = self._spoollink_head_slot_uid(head)
             mine = rep.get(head) or {}
             if want:
@@ -524,12 +536,29 @@ class SpoolMixin:
                                             'reported')
             elif mine:
                 rep.pop(head, None)
-                if self._fd_card_uid_hex(head) == mine.get('uid'):
-                    if self._fd_write(head, ''):
-                        logging.info(
-                            '[multiACE] [spoollink] head %d: card %s no '
-                            'longer fed - filament_detect entry cleared'
-                            % (self._raw(head), mine.get('uid')))
+                self._spoollink_uid_retreat(head, mine)
+
+    def _spoollink_uid_forget_all(self):
+        """SpoolLink mode left (called from the mode switch): the exit-clear
+        only reaches heads with a spool id, so an unknown card would stay
+        behind in a world that does not use it. Retreat like an unload and
+        forget - coming back then reports every loaded head again."""
+        rep = self._spoollink_uid_reported
+        for head in list(rep):
+            self._spoollink_uid_retreat(head, rep.pop(head))
+
+    def _spoollink_uid_retreat(self, head, mine):
+        """Clear the head's entry, but only while it still shows exactly
+        the UID we wrote - anything else is someone else's."""
+        try:
+            if self._fd_card_uid_hex(head) == mine.get('uid'):
+                if self._fd_write(head, ''):
+                    logging.info(
+                        '[multiACE] [spoollink] head %d: card %s no '
+                        'longer reported - filament_detect entry cleared'
+                        % (self._raw(head), mine.get('uid')))
+        except Exception:
+            pass
 
     def _spoollink_uid_log(self, head, uid, a, s, data, what):
         logging.info(

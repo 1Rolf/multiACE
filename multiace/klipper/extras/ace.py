@@ -11676,11 +11676,19 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
                 # ACE heads have no reader of their own: report the card UID
                 # of the feeding slot to filament_detect (paxx Filament
                 # Manager + SpoolLink card resolve).
+                # The traceback is logged once per distinct error: a
+                # persistent failure must not write one per second.
                 try:
                     self._spoollink_uid_tick()
-                except Exception:
-                    logging.info('[multiACE] [spoollink] UID report tick '
-                                 'failed', exc_info=True)
+                    self._spoollink_uid_tick_err = None
+                except Exception as _ue:
+                    _uerr = '%s: %s' % (type(_ue).__name__, _ue)
+                    if _uerr != getattr(self, '_spoollink_uid_tick_err',
+                                        None):
+                        self._spoollink_uid_tick_err = _uerr
+                        logging.info('[multiACE] [spoollink] UID report '
+                                     'tick failed (logged once until it '
+                                     'changes)', exc_info=True)
             # The multiace world owns the whole head: a SpoolLink spool_id
             # stamped on a non-ACE head would make Moonraker count that spool
             # NEXT TO our booking, so the stamp is taken back - spool id to

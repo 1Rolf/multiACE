@@ -497,6 +497,11 @@ class SettingsMixin:
                 self._spoollink_sent.clear()
             except Exception:
                 pass
+            try:
+                self._spoollink_uid_forget_all()
+            except Exception as _e:
+                logging.info('[multiACE] [spoollink] exit UID retreat '
+                             'failed: %s' % _e)
             if _cleared:
                 _msg = ('[multiACE] [spoollink] mode left - cleared spool '
                         'id(s) on head(s) %s so SpoolLink stops booking'
