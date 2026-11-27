@@ -170,6 +170,11 @@ class SpoolMixin:
             wh = self.printer.lookup_object('webhooks')
             kw = {'channel': int(head), 'spool_id': int(smid)}
             ent = self._spoollink_sent.get(head) or {'n': 0}
+            if int(ent.get('sid', 0)) != int(smid):
+                # A different spool starts its own budget - the count of an
+                # unsettled earlier spool must not use it up (or make the
+                # first send look like the last one, E14).
+                ent = {'n': 0}
             _cuid = self._spoollink_bound_uid(head)
             if _cuid and int(ent.get('n', 0)) + 1 >= SPOOLLINK_SEND_MAX:
                 # E14: SpoolLink drops the WHOLE resolve when it cannot use
@@ -340,9 +345,9 @@ class SpoolMixin:
             if not self.head_uses_ace(head):
                 return None, None, ''
             src = self._head_source.get(head)
-            # A failed load keeps its stamp (load_failed, persisted) and an
-            # unload that found the gate empty marks gate_empty: neither
-            # head is fed, so no card - the same gate the heal uses.
+            # E20: a failed load keeps its stamp (load_failed, persisted)
+            # and an unload that found the gate empty marks gate_empty:
+            # neither head is fed, so no card - the same gate the heal uses.
             if not src or src.get('load_failed') or src.get('gate_empty'):
                 return None, None, ''
             a, s = int(src['ace_index']), int(src['slot'])
@@ -423,9 +428,22 @@ class SpoolMixin:
         spools as well (multiACE's ACE_TAG_WRITE included)."""
         out = {}
         try:
-            # The tick only runs after ACE_LOAD_HEAD finished, so this is
-            # the final stamp (override and device colour applied).
-            src = self._head_source.get(head) or {}
+            # E22: head_source only. Every load path writes its final
+            # stamp once the filament is in (ACE_LOAD_HEAD after the RFID
+            # wait, FEED_AUTO at load finish, the background swap after its
+            # load), with override and device colour applied; the tick
+            # skips heads still loading (E20). Only a restart mid-load
+            # leaves the placeholder (CR12, known limit).
+            src = dict(self._head_source.get(head) or {})
+            # E23: the slot override on top, on a copy - a tag that turns
+            # readable again (rfid -> 2, e.g. after a restart) rewrites
+            # the capture with raw tag data and drops the override, while
+            # the display push still applies it. Same precedence here, so
+            # the Manager shows no MISMATCH against print_task_config.
+            _ovl = getattr(self, '_overlay_override', None)
+            if _ovl is not None and isinstance(src.get('ace_index'), int) \
+                    and isinstance(src.get('slot'), int):
+                src = _ovl(src['ace_index'], src['slot'], src)
             mt = (src.get('type') or '').strip()
             if not mt or mt.upper() == 'NONE':
                 return out
@@ -500,7 +518,7 @@ class SpoolMixin:
         loading = getattr(self, '_loading_heads', ())
         for head in range(4):
             if head in loading:
-                # ACE_LOAD_HEAD stamps head_source BEFORE the feed: report
+                # E20: ACE_LOAD_HEAD stamps head_source BEFORE the feed: report
                 # only once the load has finished (ok or load_failed), as
                 # the heal does - else a failed load leaves SpoolLink's
                 # claim on an empty head.
@@ -557,8 +575,11 @@ class SpoolMixin:
                         '[multiACE] [spoollink] head %d: card %s no '
                         'longer reported - filament_detect entry cleared'
                         % (self._raw(head), mine.get('uid')))
-        except Exception:
-            pass
+        except Exception as e:
+            # Rare (unload, mode exit) - log it, a card left behind must
+            # not go unnoticed.
+            logging.info('[multiACE] [spoollink] head %d: UID retreat '
+                         'failed: %s' % (self._raw(head), e))
 
     def _spoollink_uid_log(self, head, uid, a, s, data, what):
         logging.info(

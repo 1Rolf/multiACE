@@ -205,6 +205,32 @@ def test_edit_after_load_is_refreshed_without_new_event():
     assert ace.fd_entry(0)['CARD_EVENT_TIME'] == t
 
 
+def test_override_wins_over_raw_tag_capture():
+    """E23: a tag that turns readable again rewrites head_source with the
+    raw tag data and drops the slot override; the display push still
+    applies it. The report applies it too (on a copy), so the Manager
+    shows no MISMATCH - and head_source itself stays untouched."""
+    ace = _rig()
+    AM = sys.modules[H.PKG + '.ace']
+    ace._overlay_override = types.MethodType(
+        AM.MultiAce.__dict__['_overlay_override'], ace)
+    ov = {}
+    ace._override_for = lambda a, s: ov.get((a, s))
+    ace.load(0, 0, 0, UID, typ='PETG', color='FFFFFF')
+    ov[(0, 0)] = {'material': 'PETG', 'subtype': 'Basic',
+                  'brand': 'Generic', 'color': '#ff0000'}
+    ace._spoollink_uid_tick()
+    e = ace.fd_entry(0)
+    assert e['RGB_1'] == 0xFF0000 and e['SUB_TYPE'] == 'Basic'
+    assert 'VENDOR' not in e or e['VENDOR'] == 'NONE'    # generic left out
+    assert ace._head_source[0]['color'] == 'FFFFFF'      # copy only
+    t = e['CARD_EVENT_TIME']
+    del ov[(0, 0)]                      # override gone: capture again
+    ace._spoollink_uid_tick()
+    assert ace.fd_entry(0)['RGB_1'] == 0xFFFFFF
+    assert ace.fd_entry(0)['CARD_EVENT_TIME'] == t
+
+
 def test_data_refresh_skipped_after_external_clear():
     ace = _rig()
     ace.load(0, 0, 0, UID)
@@ -301,6 +327,62 @@ def test_mode_round_trip_retreats_and_reports_again():
     ace._spoollink_uid_tick()
     assert ace.fd_entry(0)['CARD_UID'] == UID_BYTES
     assert ace.fd_entry(1)['CARD_UID'] == list(bytes.fromhex(UID2))
+
+
+
+class _GCmd(object):
+    def __init__(self, **params):
+        self.params = params
+
+    def get(self, name, default=None):
+        return self.params.get(name, default)
+
+    def get_int(self, name, default=None, minval=None, maxval=None):
+        v = self.params.get(name)
+        return default if v is None else int(v)
+
+
+def test_mode_switch_command_runs_the_exit_hook():
+    """CR14: the real ACE_SET_SPOOLMAN wiring, not the hook alone - leaving
+    spoollink clears our entry, coming back reports it again. Fails if the
+    forget_all call leaves the exit branch."""
+    ace = _rig()
+    ST = sys.modules[H.PKG + '.ace_settings']
+    cmd = types.MethodType(
+        ST.SettingsMixin.__dict__['cmd_ACE_SET_SPOOLMAN'], ace)
+    ace.spoolman_url = 'http://spoolman.invalid:7912'
+    ace.spoolman_auto = False
+    ace._spoollink_agent_present = lambda: True
+    ace._ptc_official_for = lambda h: False
+    ace._spoollink_smid_for = lambda h: 0
+    ace._wt_persist = lambda *a, **k: ''
+    ace.log_always = lambda msg: None
+    ace.load(0, 0, 0, UID)                       # unknown card
+    ace._spoollink_uid_tick()
+    assert ace.fd_entry(0)['CARD_UID'] == UID_BYTES
+    cmd(_GCmd(MODE='spoolman', PERSIST='0'))
+    assert ace.spool_mode == 'spoolman'
+    assert ace.fd_entry(0)['CARD_UID'] == 0
+    assert ace._spoollink_uid_reported == {}
+    cmd(_GCmd(MODE='spoollink', PERSIST='0'))
+    ace._spoollink_uid_tick()
+    assert ace.fd_entry(0)['CARD_UID'] == UID_BYTES
+
+
+
+def test_failed_retreat_is_logged(caplog):
+    """CR15: a retreat that raises must leave a log line, not vanish."""
+    import logging
+    ace = _rig()
+    ace.load(0, 0, 0, UID)
+    ace._spoollink_uid_tick()
+
+    def boom(head):
+        raise RuntimeError('shape changed')
+    ace._fd_card_uid_hex = boom
+    with caplog.at_level(logging.INFO):
+        ace._spoollink_uid_forget_all()
+    assert 'head 0: UID retreat failed: shape changed' in caplog.text
 
 
 # -- gates -----------------------------------------------------------------
@@ -486,3 +568,19 @@ def test_last_resend_drops_card_uid():
     ace._spoollink_sent[0] = {'sid': 5, 'n': 0, 't': 0.}
     ace._spoollink_send(0, 5, 'push')
     assert ace.printer.wh.calls[-1][1].get('card_uid') == UID
+
+
+def test_send_for_another_spool_starts_its_own_budget():
+    """CR13: an exhausted count of an earlier spool must not carry over -
+    the first send for a new spool keeps the card and starts at attempt 1
+    (the 'assign' path does not reset the entry itself)."""
+    ace = _rig()
+    ace.load(0, 0, 0, UID)
+    _bind(ace, UID)
+    SP = sys.modules[H.PKG + '.ace_spool']
+    ace._spoollink_sent[0] = {'sid': 4, 'n': SP.SPOOLLINK_SEND_MAX + 1,
+                              't': 0.}
+    ace._spoollink_send(0, 5, 'assign')
+    assert ace.printer.wh.calls[-1][1].get('card_uid') == UID
+    assert ace._spoollink_sent[0]['sid'] == 5
+    assert ace._spoollink_sent[0]['n'] == 1

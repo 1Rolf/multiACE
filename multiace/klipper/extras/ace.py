@@ -11676,8 +11676,9 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
                 # ACE heads have no reader of their own: report the card UID
                 # of the feeding slot to filament_detect (paxx Filament
                 # Manager + SpoolLink card resolve).
-                # The traceback is logged once per distinct error: a
-                # persistent failure must not write one per second.
+                # E21: the traceback is logged once, until a tick succeeds
+                # or the error text changes - a persistent failure must not
+                # write one per second.
                 try:
                     self._spoollink_uid_tick()
                     self._spoollink_uid_tick_err = None
