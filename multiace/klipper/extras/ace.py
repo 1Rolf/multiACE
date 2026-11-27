@@ -1730,6 +1730,10 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
         # restart the first heal push re-enters the wrapper and re-sends
         # once, which is exactly the self-heal we want.
         self._spoollink_sent = {}
+        # SpoolLink-mode card UID last reported to filament_detect per head
+        # (_spoollink_uid_tick). RAM only: a restart empties filament_detect,
+        # so it must report again.
+        self._spoollink_uid_reported = {}
         # One clear attempt per (head, wanted identity) for the stale-claim
         # release in the heal - a failing clear must not retry at 1 Hz.
         self._spoollink_cleared = {}
@@ -11669,6 +11673,14 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
                             self._spoollink_verify(_vh)
                 except Exception:
                     pass
+                # ACE heads have no reader of their own: report the card UID
+                # of the feeding slot to filament_detect (paxx Filament
+                # Manager + SpoolLink card resolve).
+                try:
+                    self._spoollink_uid_tick()
+                except Exception:
+                    logging.info('[multiACE] [spoollink] UID report tick '
+                                 'failed', exc_info=True)
             # The multiace world owns the whole head: a SpoolLink spool_id
             # stamped on a non-ACE head would make Moonraker count that spool
             # NEXT TO our booking, so the stamp is taken back - spool id to

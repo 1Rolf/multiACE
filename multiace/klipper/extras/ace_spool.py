@@ -47,6 +47,11 @@ SPOOLLINK_RESOLVE_METHOD = 'spoollink_resolve_spool'
 SPOOLLINK_STARTUP_CHECK_DELAY = 5.0
 SPOOLLINK_RESEND_S = 5.0
 SPOOLLINK_SEND_MAX = 3
+# filament_detect field that marks a paxx build whose SpoolLink resolves a
+# card on a NEW event time (paxx #657). Absent -> the UID report is off: an
+# entry without it never triggers a resolve, and such a build may also
+# predate the resolver's card_uid argument.
+FD_EVENT_TIME_KEY = 'CARD_EVENT_TIME'
 
 
 class SpoolMixin:
@@ -163,16 +168,19 @@ class SpoolMixin:
                     self._spoollink_sent.pop(head, None)
                     return False
             wh = self.printer.lookup_object('webhooks')
-            wh.call_remote_method(SPOOLLINK_RESOLVE_METHOD,
-                                  channel=int(head), spool_id=int(smid))
+            kw = {'channel': int(head), 'spool_id': int(smid)}
+            _cuid = self._spoollink_bound_uid(head)
+            if _cuid:
+                kw['card_uid'] = _cuid
+            wh.call_remote_method(SPOOLLINK_RESOLVE_METHOD, **kw)
             ent = self._spoollink_sent.get(head) or {'n': 0}
             self._spoollink_sent[head] = {
                 'sid': int(smid),
                 't': self.reactor.monotonic(),
                 'n': int(ent.get('n', 0)) + 1}
             logging.info('[multiACE] [spoollink] head %d -> resolver '
-                         'spool_id=%d (%s, attempt %d)'
-                         % (self._raw(head), smid, why,
+                         'spool_id=%d card_uid=%s (%s, attempt %d)'
+                         % (self._raw(head), smid, _cuid or '-', why,
                             self._spoollink_sent[head]['n']))
             return True
         except Exception as e:
@@ -298,6 +306,240 @@ class SpoolMixin:
                     % (self._raw(head), ent.get('sid'), n))
         except Exception:
             pass
+
+    # -- card UID report (SpoolLink world) --------------------------------
+    #
+    # paxx keeps a channel's card in filament_detect.info[ch].CARD_UID: its
+    # Filament Manager shows it there (and offers Create only with it), and
+    # SpoolLink resolves a card whenever that entry gets a new
+    # CARD_EVENT_TIME. An ACE head has no reader of its own, so multiACE is
+    # the external reader for it and reports the UID of the slot feeding
+    # the head. The entry is written DIRECTLY and never through
+    # filament_detect/set: on a head stock already flags official, that
+    # endpoint routes even a UID-only set through _filament_info_update as
+    # a clear, which empties print_task_config (identity and spool id).
+    # This report touches filament_detect only, so the identity stays with
+    # the existing push/heal path and OFFICIAL stays False.
+
+    def _spoollink_head_slot_uid(self, head):
+        """(ace_idx, slot, uid) of the slot feeding an ACE head, uid '' when
+        the head is unloaded, not ACE-fed, or the slot has no usable UID. A
+        truncated cascade UID (88xxxxxx, firmware sentinel of a 7-byte
+        MIFARE) is not reported: any other reader sees the full UID, so a
+        Spoolman link made from it would match nowhere else."""
+        try:
+            if not self.head_uses_ace(head):
+                return None, None, ''
+            src = self._head_source.get(head)
+            if not src:
+                return None, None, ''
+            a, s = int(src['ace_index']), int(src['slot'])
+            uid = self._slot_read_uid(a, s)
+            if not uid or len(uid) % 2 or not re.fullmatch(r'[0-9A-F]+', uid):
+                return a, s, ''
+            from .ace_rc522 import AceTagReader
+            if AceTagReader._is_truncated_uid(uid):
+                return a, s, ''
+            return a, s, uid
+        except Exception:
+            return None, None, ''
+
+    def _spoollink_bound_uid(self, head):
+        """The card UID to send WITH a resolver spool_id call, else ''.
+
+        Only when the slot's binding was made by this very UID: the UID is
+        one of the bound spool's codes - an auto-bind by card, or a hand
+        assignment that learned it (ACE_SPOOL_ASSIGN LEARN_UID). spool_id +
+        card_uid makes SpoolLink link the card to that spool and unlink it
+        everywhere else, so a binding made only by the article SKU must
+        never carry it: a second roll of the same article would get its UID
+        linked to the first roll's spool for good."""
+        try:
+            if not self._spoollink_fd_capable():
+                return ''
+            a, s, uid = self._spoollink_head_slot_uid(head)
+            if not uid:
+                return ''
+            sid = self._spool_binding.get(self._spool_key(a, s))
+            sp = self._spools.get(str(sid)) if sid else None
+            if not sp:
+                return ''
+            if self._sku_canon(uid) not in self._sku_codes(sp.get('sku')):
+                return ''
+            return uid
+        except Exception:
+            return ''
+
+    def _spoollink_fd_capable(self):
+        """filament_detect present and carrying CARD_EVENT_TIME (paxx
+        #657+), with a per-channel entry list we can write."""
+        try:
+            fd = self.printer.lookup_object('filament_detect', None)
+            if fd is None:
+                return False
+            from extras import filament_protocol as _fp
+            if FD_EVENT_TIME_KEY not in getattr(_fp, 'FILAMENT_INFO_STRUCT',
+                                                {}):
+                return False
+            return isinstance(getattr(fd, '_filament_info', None),
+                              (list, dict))
+        except Exception:
+            return False
+
+    def _fd_card_uid_hex(self, head):
+        """CARD_UID of a filament_detect channel as upper hex, '' if none."""
+        try:
+            fd = self.printer.lookup_object('filament_detect', None)
+            info = fd._filament_info[int(head)]
+            raw = (info or {}).get('CARD_UID')
+            if not isinstance(raw, (list, tuple)) or not any(raw):
+                return ''
+            return ''.join('%02X' % (int(b) & 0xFF) for b in raw)
+        except Exception:
+            return ''
+
+    def _spoollink_tag_data(self, head, a, s):
+        """Filament fields that go with the UID, so the Filament Manager's
+        Create form arrives pre-filled. From the head's load-time capture
+        (the identity multiACE already pushes). VENDOR only when the tag
+        names a real brand. The Manager flags MISMATCH when a reported
+        vendor differs from the bound Spoolman spool, or - unbound - from
+        print_task_config, where multiACE stores an empty brand as
+        'Generic'; no single value fits both, so an empty or generic brand
+        is left out. It is not derived from the tag layout either: the
+        Anycubic layout has no signature and is written to third-party
+        spools as well (multiACE's ACE_TAG_WRITE included)."""
+        out = {}
+        try:
+            src = self._head_source.get(head) or {}
+            if not (src.get('type') or '').strip():
+                # A load stamps head_source before its capture is filled:
+                # fall back to the slot's live identity until it is.
+                slots = (self._info_per_ace.get(a) or {}).get('slots') or []
+                slot = slots[s] if 0 <= s < len(slots) else {}
+                rgb = slot.get('color') or ()
+                src = {'type': slot.get('type'),
+                       'subtype': slot.get('subtype'),
+                       'brand': slot.get('brand'),
+                       'color': ('%02X%02X%02X' % tuple(int(c) for c in rgb[:3])
+                                 if len(rgb) >= 3 else '')}
+            mt = (src.get('type') or '').strip()
+            if not mt or mt.upper() == 'NONE':
+                return out
+            out['MAIN_TYPE'] = mt
+            sub = (src.get('subtype') or '').strip()
+            if sub:
+                out['SUB_TYPE'] = sub
+            col = (src.get('color') or '').strip().lstrip('#')[:6]
+            if re.fullmatch(r'[0-9A-Fa-f]{6}', col):
+                out['RGB_1'] = int(col, 16)
+                out['ALPHA'] = 0xFF
+            brand = (src.get('brand') or '').strip()
+            if brand and brand.lower() != 'generic':
+                out['VENDOR'] = brand
+        except Exception:
+            pass
+        return out
+
+    def _fd_write(self, head, uid, data=None, event_time=None):
+        """Write a filament_detect channel entry: `uid` (hex) plus `data`,
+        or the empty default entry when uid is ''. OFFICIAL False,
+        CARD_EVENT_TIME stamped (the SpoolLink trigger) - or kept at
+        `event_time` for a data-only refresh of the same card, which must
+        not fire another resolve. print_task_config is never touched.
+        Returns True when written."""
+        try:
+            fd = self.printer.lookup_object('filament_detect', None)
+            from extras import filament_protocol as _fp
+            info = dict(_fp.FILAMENT_INFO_STRUCT)
+            if uid:
+                info['CARD_UID'] = list(bytes.fromhex(uid))
+                info.update(data or {})
+                info['COLOR_NUMS'] = 1
+                info['ARGB_COLOR'] = ((int(info.get('ALPHA', 0xFF)) & 0xFF)
+                                      << 24 | (int(info.get('RGB_1', 0))
+                                               & 0xFFFFFF))
+            info['OFFICIAL'] = False
+            info[FD_EVENT_TIME_KEY] = (event_time if event_time is not None
+                                       else self.reactor.monotonic())
+            fd._filament_info[int(head)] = info
+            return True
+        except Exception as e:
+            logging.info('[multiACE] [spoollink] head %d: filament_detect '
+                         'write failed: %s' % (self._raw(head), e))
+            return False
+
+    def _spoollink_uid_tick(self):
+        """1 Hz from the heartbeat: report each ACE head's slot UID.
+
+        EDGE-triggered on what we WANT to report, not on what the entry
+        shows: written once per change of the wanted UID (load, swap,
+        refill, parked swap, a new tag read). Something else clearing the
+        entry afterwards (the unload clear, a hand unassign) is not undone
+        - re-writing would re-fire SpoolLink's card resolve and re-claim a
+        spool that was just released. The memory is RAM only, so a Klipper
+        restart (which empties filament_detect) reports again.
+
+        Retreat: when the wanted UID goes away, the entry is cleared only
+        if it still shows exactly the UID we wrote.
+
+        Data refresh: a load stamps head_source before its capture is
+        complete, so the filament fields can arrive after the UID. Same
+        card, different data, entry still ours -> the fields are rewritten
+        with the SAME event time (no second resolve)."""
+        if not self._spoollink_active() or self._swap_in_progress:
+            return
+        if not self._spoollink_fd_capable():
+            return
+        rep = self._spoollink_uid_reported
+        for head in range(4):
+            a, s, want = self._spoollink_head_slot_uid(head)
+            mine = rep.get(head) or {}
+            if want:
+                data = self._spoollink_tag_data(head, a, s)
+                if mine.get('uid') == want:
+                    if (data != mine.get('data')
+                            and self._fd_card_uid_hex(head) == want):
+                        try:
+                            _et = self.printer.lookup_object(
+                                'filament_detect')._filament_info[
+                                    int(head)].get(FD_EVENT_TIME_KEY)
+                        except Exception:
+                            _et = None
+                        if _et and self._fd_write(head, want, data,
+                                                  event_time=_et):
+                            mine['data'] = data
+                            self._spoollink_uid_log(head, want, a, s, data,
+                                                    'updated')
+                    continue
+                rep[head] = {'uid': want, 'data': data}
+                if self._fd_card_uid_hex(head) == want:
+                    # Already there (another reporter, or the same card
+                    # re-reported) - no new event, no extra resolve; a
+                    # data difference is refreshed on the next tick.
+                    rep[head]['data'] = None
+                    continue
+                if self._fd_write(head, want, data):
+                    self._spoollink_uid_log(head, want, a, s, data,
+                                            'reported')
+            elif mine:
+                rep.pop(head, None)
+                if self._fd_card_uid_hex(head) == mine.get('uid'):
+                    if self._fd_write(head, ''):
+                        logging.info(
+                            '[multiACE] [spoollink] head %d: card %s no '
+                            'longer fed - filament_detect entry cleared'
+                            % (self._raw(head), mine.get('uid')))
+
+    def _spoollink_uid_log(self, head, uid, a, s, data, what):
+        logging.info(
+            '[multiACE] [spoollink] head %d: %s card %s (MMU %d slot %d, '
+            '%s) in filament_detect'
+            % (self._raw(head), what, uid, self._disp(a), self._disp(s),
+               '/'.join(str(v) for v in (
+                   data.get('VENDOR', '-'), data.get('MAIN_TYPE', '-'),
+                   data.get('SUB_TYPE', '-'),
+                   '%06X' % data['RGB_1'] if 'RGB_1' in data else '-'))))
 
     def _inherit_prev_capture(self, head, ace_index, slot, ident):
         """Stock's backup-guard semantics, ported to the head_source
